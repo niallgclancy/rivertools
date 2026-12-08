@@ -1,304 +1,183 @@
-# Optimized Function to Compare Values in Two Columns Across Spatial Objects (rivmatch)
-# Now includes spatial clipping and NA removal for faster processing
-
-rivmatch <- function(sf1, sf2, column_name, searchdist) {
-  library(sf)         # For handling spatial objects
-  library(stringdist) # For calculating string similarity
-  library(units)      # For handling distances
-  
-  # Check if the column exists in both spatial objects
-  if (!(column_name %in% colnames(sf1))) {
-    stop(paste("Column", column_name, "not found in the first spatial object."))
+# Match named sampling points to nearby reference features.
+#
+# searchdist: radius in metres (or a length with units), scalar or one per point.
+# candidate_id: optional stable unique ID column in sf2; also used for diagnostics.
+# ambiguity_m: exact matches separated by <= this distance difference are reviewed
+#              rather than snapped (default 1 m).
+# match retains the legacy strings TRUE, MAYBE and FALSE. Only unambiguous
+# normalized exact matches are snapped; fuzzy matches are review leads only.
+# Geometry and order are retained for all other rows. original_geometry retains
+# pre-snap geometry. distance_to_nearest reports the ranked candidate's distance
+# (NA if none was ranked); nearest_candidate_distance_m is strictly spatial.
+rivmatch <- function(sf1, sf2, column_name, searchdist,
+                     candidate_id = NULL, ambiguity_m = 1) {
+  if (!inherits(sf1, "sf") || !inherits(sf2, "sf")) stop("Both inputs must be sf objects.")
+  if (length(column_name) != 1L || is.na(column_name) ||
+      !column_name %in% names(sf1) || !column_name %in% names(sf2)) {
+    stop("column_name must identify a column in both sf objects.")
   }
-  if (!(column_name %in% colnames(sf2))) {
-    stop(paste("Column", column_name, "not found in the second spatial object."))
+  if (is.na(sf::st_crs(sf1)) || is.na(sf::st_crs(sf2))) {
+    stop("Both inputs need a known CRS.")
   }
-  
-  # Store rows with NA values from sf1 to add them back later
-  sf1_na <- sf1[is.na(sf1[[column_name]]), ]
-  
-  # Remove rows in sf1 and sf2 with NA values in the column_name
-  sf1 <- sf1[!is.na(sf1[[column_name]]), ]
-  sf2 <- sf2[!is.na(sf2[[column_name]]), ]
-  
-  # Extract the columns and make them lowercase for case-insensitive comparison
-  col1 <- tolower(sf1[[column_name]])
-  col2 <- tolower(sf2[[column_name]])
-  
-  # Clip sf2 to the bounding box of sf1 with a buffer of searchdist
-  bbox_buffer <- st_buffer(st_union(st_geometry(sf1)), dist = set_units(searchdist, "m"))
-  sf2_clipped <- sf2[st_intersects(sf2, bbox_buffer, sparse = FALSE), ]
-  
-  # Find the nearest feature in sf2_clipped for each feature in sf1
-  nearest_indices <- st_nearest_feature(sf1, sf2_clipped)
-  
-  # Calculate distances between each feature in sf1 and its nearest feature in sf2_clipped
-  distances <- st_distance(sf1, sf2_clipped[nearest_indices, ], by_element = TRUE)
-  
-  # Calculate similarity and categorize matches
-  match_result <- sapply(1:length(col1), function(i) {
-    if (is.na(col1[i]) || is.na(col2[nearest_indices[i]])) {
-      return("FALSE")
-    }
-    max_length <- max(nchar(col1[i]), nchar(col2[nearest_indices[i]]))
-    if (max_length == 0) {
-      return("FALSE")
-    }
-    similarity <- 1 - stringdist::stringdist(col1[i], col2[nearest_indices[i]], method = "lv") / max_length
-    if (is.na(similarity)) {
-      return("FALSE")
-    } else if (similarity >= 0.9) {
-      return("TRUE")
-    } else if (similarity >= 0.7) {
-      return("MAYBE")
-    } else {
-      return("FALSE")
-    }
-  })
-  
-  # Create result object to store modified geometry
-  result <- sf1
-  
-  # Snap TRUE matches to the nearest feature
-  for (i in which(match_result == "TRUE")) {
-    snapped_geometry <- st_nearest_points(sf1[i, ], sf2_clipped[nearest_indices[i], ])
-    snapped_point <- st_cast(snapped_geometry, "POINT")[2] # Extract the snapped point
-    
-    if (!st_is_empty(snapped_point)) {
-      result[i, ] <- st_set_geometry(result[i, ], snapped_point) # Update the geometry
-    }
+  if (any(!sf::st_is_empty(sf1) & sf::st_geometry_type(sf1) != "POINT")) {
+    stop("sf1 must contain POINT geometries.")
   }
-  
-  # Handle cases where match is FALSE by searching nearby features and snapping coordinates
-  for (i in which(match_result == "FALSE")) {
-    nearby_indices <- which(as.numeric(st_distance(sf1[i, ], sf2_clipped, by_element = FALSE)) <= as.numeric(set_units(searchdist, "m")))
-    if (length(nearby_indices) > 0) {
-      for (j in nearby_indices) {
-        if (is.na(col1[i]) || is.na(col2[j])) {
-          next
-        }
-        max_length <- max(nchar(col1[i]), nchar(col2[j]))
-        if (max_length == 0) {
-          next
-        }
-        similarity <- 1 - stringdist::stringdist(col1[i], col2[j], method = "lv") / max_length
-        if (is.na(similarity)) {
-          next
-        }
-        if (similarity >= 0.9) { # Only consider TRUE matches for snapping
-          match_result[i] <- "TRUE"
-          distances[i] <- st_distance(sf1[i, ], sf2_clipped[j, ], by_element = TRUE)
-          nearest_indices[i] <- j
-          
-          # Extract the nearest point on the line
-          snapped_geometry <- st_nearest_points(sf1[i, ], sf2_clipped[j, ])
-          snapped_point <- st_cast(snapped_geometry, "POINT")[2] # Extract the snapped point
-          
-          if (!st_is_empty(snapped_point)) {
-            result[i, ] <- st_set_geometry(result[i, ], snapped_point) # Update the geometry
-          }
-          break
-        }
-      }
+  valid2 <- !sf::st_is_empty(sf2)
+  if (any(valid2 & !sf::st_geometry_type(sf2) %in%
+          c("POINT", "MULTIPOINT", "LINESTRING", "MULTILINESTRING"))) {
+    stop("sf2 must contain point or line geometries.")
+  }
+  n <- nrow(sf1)
+  if (inherits(searchdist, "units")) searchdist <- units::set_units(searchdist, "m", mode = "standard")
+  if (!is.numeric(searchdist) || !length(searchdist) %in% c(1L, n) ||
+      any(!is.finite(searchdist) | searchdist < 0)) stop("Invalid searchdist.")
+  if (!is.numeric(ambiguity_m) || length(ambiguity_m) != 1L ||
+      !is.finite(ambiguity_m) || ambiguity_m < 0) stop("Invalid ambiguity_m.")
+  searchdist <- rep_len(as.numeric(searchdist), n)
+  reserved <- c("match", "distance_to_nearest", "original_geometry",
+                "candidate_id", "candidate_name", "candidate_similarity",
+                "candidate_count", "nearest_candidate_distance_m", "match_reason")
+  if (attr(sf1, "sf_column") %in% reserved ||
+      length(intersect(setdiff(reserved, c("match", "distance_to_nearest")), names(sf1)))) {
+    stop("sf1 contains a reserved output column.")
+  }
+
+  short <- c(n = "north", s = "south", e = "east", w = "west",
+             ne = "northeast", nw = "northwest", se = "southeast", sw = "southwest",
+             upr = "upper", lwr = "lower", lt = "little", cr = "creek",
+             ck = "creek", r = "river", riv = "river", brk = "brook",
+             fk = "fork", br = "branch")
+  normalize <- function(x) {
+    x <- as.character(x)
+    vapply(x, function(z) {
+      if (is.na(z)) return("")
+      z <- tolower(trimws(z))
+      # Periods within initials and hyphenated compass directions are formatting.
+      z <- gsub("[.]", "", z)
+      z <- gsub("[^[:alnum:]]+", " ", z)
+      z <- gsub("\\b(north|south) (east|west)\\b", "\\1\\2", z, perl = TRUE)
+      a <- strsplit(trimws(z), " +")[[1L]]
+      k <- match(a, names(short))
+      a[!is.na(k)] <- unname(short[k[!is.na(k)]])
+      paste(a, collapse = " ")
+    }, character(1), USE.NAMES = FALSE)
+  }
+  guards <- c("north", "south", "east", "west", "northeast", "northwest",
+              "southeast", "southwest", "upper", "lower", "little", "big",
+              "main", "middle", "left", "right", "eastward", "westward",
+              "fork", "branch", "creek", "river", "brook", "stream", "run",
+              "ditch", "canal", "slough", "tributary", "lake", "pond", "reservoir")
+  guard <- function(x) {
+    w <- strsplit(x, " ", fixed = TRUE)[[1L]]
+    paste(w[w %in% guards], collapse = " ")
+  }
+  name1 <- normalize(sf1[[column_name]])
+  name2 <- normalize(sf2[[column_name]])
+  guards2 <- vapply(name2, guard, character(1))
+  if (!is.null(candidate_id)) {
+    if (length(candidate_id) != 1L || is.na(candidate_id) || !candidate_id %in% names(sf2)) {
+      stop("candidate_id must identify a column in sf2.")
     }
+    key <- as.character(sf2[[candidate_id]])
+    if (anyNA(key) || any(!nzchar(trimws(key))) || anyDuplicated(key)) {
+      stop("candidate_id values must be nonempty and unique.")
+    }
+  } else {
+    # Stable across reordered input even without a source ID. Exact duplicate
+    # name/location rows get the same key and remain ambiguous.
+    key <- paste(name2, sf::st_as_text(sf::st_geometry(sf2)), sep = " | ")
   }
-  
-  # Add the match result and distance to the result object
-  result$match <- match_result
-  result$distance_to_nearest <- set_units(distances, "m") # Ensure distance is in meters
-  
-  # Add back rows with NA values (labelled as FALSE matches)
-  if (nrow(sf1_na) > 0) {
-    sf1_na$match <- "FALSE"
-    sf1_na$distance_to_nearest <- NA
-    result <- rbind(result, sf1_na)
+
+  # Work in the reference CRS so corrected points lie on that input geometry.
+  # Geographic matching uses spherical distances, and restores caller settings.
+  g1_original <- sf::st_geometry(sf1)
+  g1 <- sf::st_transform(sf::st_zm(g1_original), sf::st_crs(sf2))
+  g2 <- sf::st_zm(sf::st_geometry(sf2))
+  out <- g1_original
+  if (isTRUE(sf::st_is_longlat(g2)) && !sf::sf_use_s2()) {
+    on.exit(suppressMessages(sf::sf_use_s2(FALSE)), add = TRUE)
+    suppressMessages(sf::sf_use_s2(TRUE))
   }
-  
-  return(result)
-}
+  status <- rep("FALSE", n)
+  reason <- rep("no_candidate", n)
+  best_dist <- nearest_dist <- similarity <- rep(NA_real_, n)
+  best_key <- best_name <- rep(NA_character_, n)
+  nnear <- integer(n)
 
-
-
-
-
-# Comprehensive example usage:
-library(sf)
-library(ggplot2)
-
-# Create the first spatial object (sf1) with names and coordinates representing data collection points
-sf1 <- st_as_sf(
-  data.frame(
-    id = 1:6,
-    name = c("Alice Creek", NA, "Charlie Creek", "David Brook", "DONKEY Creek", "Frank Creek"),
-    lon = c(0.5, 1.1, 2.3, 3, 1.5, 3),
-    lat = c(-1.4, 0.9, 1.2, 1, -0.7, -1.1)
-  ),
-  coords = c("lon", "lat"),
-  crs = 4326
-)
-
-# Create the second spatial object (sf2) as a river system with tributaries flowing into a main river
-sf2 <- st_as_sf(
-  data.frame(
-    id = 1:4,
-    name = c("ROCK River", "Charley Creek", "Frank Creek", "Donkey Creek"),
-    wkt = c(
-      "LINESTRING (0 2, 1 1, 2 0, 3 -1)",   # Rock River, flowing from top-left to lower-right
-      "LINESTRING (2 0, 2.5 1, 3 2)",       # Charlene Creek, flowing into Rock River
-      "LINESTRING (3 -1, 3.5 0, 4 1)",      # Frank Creek, flowing into Rock River
-      "LINESTRING (0 -2, 1 -1, 2 0, 3 -1, 4 -2)" # Main River, connecting tributaries
+  q <- which(nzchar(name1) & !sf::st_is_empty(g1))
+  pool <- which(valid2)
+  reason[!nzchar(name1)] <- "missing_name"
+  reason[sf::st_is_empty(g1)] <- "empty_geometry"
+  for (radius in unique(searchdist[q])) {
+    rows <- q[searchdist[q] == radius]
+    if (!length(pool)) break
+    hits <- sf::st_is_within_distance(
+      g1[rows], g2[pool], dist = units::set_units(radius, "m", mode = "standard")
     )
-  ),
-  wkt = "wkt",
-  crs = 4326
-)
-
-# Run rivmatch to match data points to the river system
-result <- rivmatch(sf1, sf2, "name", searchdist = 1000000) # 1,000,000 meters search distance
-print(result)
-
-# VIEW ORIGINAL LOCATIONS
-sf1 %>%
-  ggplot() +
-  geom_sf() +
-  geom_sf_text(aes(label = name)) +
-  geom_sf(data = sf2, color = "blue", size = 1) +
-  geom_sf_text(data = sf2, aes(label = name), color="blue", size=2)
-
-# VIEW Updated Object
-sf1 %>%
-  ggplot() +
-  geom_sf(data = sf2, color = "blue", size = 1) +
-  geom_sf_text(data = sf2, aes(label = name), color="blue", size=2)+ 
-  geom_sf_text(data = result, aes(label = name)) +
-  geom_sf(data = result, aes(color = match, size = match))
-
-
-
-
-
-
-
-
-
-###################est.month.mean function
-
-# Load required libraries
-library(dataRetrieval)
-library(dplyr)
-library(lubridate)
-library(geosphere)  # For calculating distances between sites
-library(readxl)  # For reading Excel files
-library(sf)  # For handling spatial data
-library(units)  # For handling units
-library(stringr)  # For string manipulation
-
-# Load the Excel file with site numbers
-sites_df <- read_excel("sitesnwisalltemps.xlsx")
-
-# Ensure site numbers are treated as character to preserve leading zeros and filter for 8-digit site numbers
-sites_df <- sites_df %>% 
-  mutate(SiteNumber = as.character(SiteNumber)) %>% 
-  filter(nchar(SiteNumber) == 8)
-
-# Retrieve site metadata to get coordinates
-site_metadata <- whatNWISsites(siteNumber = sites_df$SiteNumber)
-
-# Filter for sites with valid latitude and longitude
-site_metadata <- site_metadata %>% 
-  filter(!is.na(dec_lat_va) & !is.na(dec_long_va)) %>% 
-  select(site_no, dec_lat_va, dec_long_va)
-
-# Function to estimate mean August temperatures for an sf object with instantaneous readings
-est.month.mean <- function(instantaneous_sf, searchdist = set_units(50, "miles")) {  # Default search distance in miles
-  # Ensure the sf object is in the correct CRS (WGS84)
-  instantaneous_sf <- st_transform(instantaneous_sf, crs = 4326)
-  
-  # Combine date and time columns into a single datetime object
-  instantaneous_sf <- instantaneous_sf %>%
-    filter(!is.na(Time)) %>%  # Filter out rows with NA in Time
-    mutate(
-      date_str = sprintf("%04d-%02d-%02d", as.integer(Year), as.integer(Month), as.integer(Day)),
-      time_clean = if_else(str_detect(Time, "^\\d{2}:\\d{2}:\\d{2}$"), Time, NA_character_),
-      time_formatted = if_else(!is.na(time_clean), format(hms(time_clean), "%H:%M"), NA_character_),
-      date.time = if_else(!is.na(time_formatted), ymd_hm(paste(date_str, time_formatted)), NA_POSIXct_)
-    ) %>% 
-    filter(!is.na(date.time))  # Filter out rows where date.time could not be parsed
-  
-  # Convert site metadata to an sf object
-  site_sf <- st_as_sf(site_metadata, coords = c("dec_long_va", "dec_lat_va"), crs = 4326)
-  
-  # Initialize an empty list to store results
-  estimated_temps <- vector("list", nrow(instantaneous_sf))
-  
-  # Convert search distance to meters if necessary
-  if (!inherits(searchdist, "units")) {
-    searchdist <- set_units(searchdist, "m")
-  }
-  
-  # Loop through each instantaneous reading
-  for (i in seq_len(nrow(instantaneous_sf))) {
-    inst_point <- instantaneous_sf[i, ]
-    inst_temp <- inst_point$inst.temp
-    inst_time <- inst_point$date.time
-    inst_year <- year(inst_time)  # Extract the year from the instantaneous reading
-    
-    # Find USGS sites within the specified distance
-    distances <- st_distance(inst_point, site_sf)
-    nearby_sites <- site_sf[distances <= searchdist, ]
-    
-    # Initialize variable to store best match
-    best_estimate <- NA
-    
-    # Check each nearby site for matching time data
-    for (j in seq_len(nrow(nearby_sites))) {
-      site_no <- nearby_sites$site_no[j]
-      
-      # Retrieve continuous temperature data for August of the same year as the instantaneous reading
-      continuous_data <- readNWISuv(siteNumbers = site_no, parameterCd = '00010', 
-                                    startDate = paste0(inst_year, '-08-01'), 
-                                    endDate = paste0(inst_year, '-08-31'))
-      
-      # Identify the correct temperature column name dynamically
-      temp_col <- grep('^X_00010_00000$', names(continuous_data), value = TRUE)
-      
-      # Skip if temperature data is missing
-      if (length(temp_col) == 0) next
-      
-      # Prepare continuous data
-      continuous_data <- continuous_data %>% 
-        select(dateTime, temp_continuous = all_of(temp_col)) %>% 
-        filter(!is.na(temp_continuous))
-      
-      # Find the closest reading within 1 hour
-      closest_reading <- continuous_data %>% 
-        filter(between(dateTime, inst_time - hours(1), inst_time + hours(1))) %>% 
-        arrange(abs(difftime(dateTime, inst_time, units = "mins"))) %>% 
-        slice(1)
-      
-      # If a close reading exists, estimate mean August temperature
-      if (nrow(closest_reading) > 0) {
-        temp_offset <- inst_temp - closest_reading$temp_continuous
-        mean_august_temp <- mean(continuous_data$temp_continuous, na.rm = TRUE)
-        estimated_mean_temp <- mean_august_temp + temp_offset
-        
-        # Select the first valid estimate
-        best_estimate <- estimated_mean_temp
-        break  # Stop checking other sites once a valid estimate is found
+    for (k in seq_along(rows)) {
+      i <- rows[k]
+      ids <- pool[hits[[k]]]
+      if (!length(ids)) next
+      dist <- as.numeric(units::set_units(
+        sf::st_distance(g1[i], g2[ids]), "m", mode = "standard"
+      ))
+      in_radius <- is.finite(dist) & dist <= radius
+      ids <- ids[in_radius]; dist <- dist[in_radius]
+      nnear[i] <- length(ids)
+      if (!length(ids)) next
+      nearest_dist[i] <- min(dist)
+      sim <- 1 - as.numeric(utils::adist(name1[i], name2[ids])) /
+        pmax(nchar(name1[i]), nchar(name2[ids]))
+      compatible <- nzchar(name2[ids]) & guards2[ids] == guard(name1[i])
+      exact <- compatible & name1[i] == name2[ids]
+      leads <- compatible & sim >= 0.7
+      # Rank all candidates; select exact over fuzzy, then by similarity,
+      # distance and stable identifier. Conflicts cannot become fuzzy leads.
+      ranked <- order(-as.integer(exact), -as.integer(leads), -sim, dist,
+                      key[ids], as.character(sf2[[column_name]][ids]), method = "radix")
+      j <- ranked[1L]
+      best_key[i] <- key[ids[j]]
+      best_name[i] <- as.character(sf2[[column_name]][ids[j]])
+      best_dist[i] <- dist[j]
+      similarity[i] <- sim[j]
+      reason[i] <- if (!compatible[j] && nzchar(name2[ids[j]])) {
+        "modifier_or_feature_conflict"
+      } else {
+        "no_name_match"
       }
+      if (!leads[j]) next
+      status[i] <- "MAYBE"
+      reason[i] <- "fuzzy_lead_only"
+      if (!exact[j]) next
+      if (sum(exact & abs(dist - dist[j]) <= ambiguity_m) > 1L) {
+        reason[i] <- "ambiguous_exact"
+        next
+      }
+      # st_nearest_points(S2) can emit an empty line for coincident points.
+      # Keep the original point if it is already on the feature.
+      if (dist[j] != 0) {
+        link <- sf::st_nearest_points(g1[i], g2[ids[j]], pairwise = TRUE)
+        ep <- sf::st_cast(link, "POINT")
+        if (length(ep) != 2L || sf::st_is_empty(ep[2L])) {
+          reason[i] <- "snap_geometry_unavailable"
+          next
+        }
+        out[i] <- sf::st_transform(ep[2L], sf::st_crs(g1_original))
+      }
+      status[i] <- "TRUE"
+      reason[i] <- "exact_name"
     }
-    
-    # Store the estimated mean temperature
-    estimated_temps[[i]] <- best_estimate
   }
-  
-  # Append the estimated temperatures to the original sf object
-  instantaneous_sf$Estimated_Mean_August_Temp <- unlist(estimated_temps)
-  
-  return(instantaneous_sf)
+  result <- sf1
+  sf::st_geometry(result) <- out
+  result$match <- status
+  result$distance_to_nearest <- units::set_units(best_dist, "m", mode = "standard")
+  result$original_geometry <- g1_original
+  result$candidate_id <- best_key
+  result$candidate_name <- best_name
+  result$candidate_similarity <- similarity
+  result$candidate_count <- nnear
+  result$nearest_candidate_distance_m <- nearest_dist
+  result$match_reason <- reason
+  result
 }
-
-# Example usage:
-# instantaneous_sf <- st_read("path/to/your_instantaneous_readings.shp")
-# result_sf <- est.month.mean(instantaneous_sf, searchdist = set_units(100, "km"))  # Search within 100 km
-# print(result_sf)

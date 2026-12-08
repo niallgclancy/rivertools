@@ -1,31 +1,22 @@
-This repository currently contains two functions. They were designed using ChatGPT 4o mini.
-
 # rivmatch()
 
-**Description:**
+Match named sampling points to nearby reference flowlines. Run `source("rivmatch.R")` from the repository root; sourcing does not run an example, query a web service, or read an external file. Requires R packages **sf** and **units**.
 
-**rivmatch()** is a function for cleaning messy river and stream data. Point data is often collected to represent sampling sites (fish surveys, water quality collection, etc), but often the GPS locations do not align with digitized stream layers from NHD or similar line-type GIS files. This function uses the sf (simple features) package for spatial data.
-This function looks for matches (case insensitive) between stream name columns in sf objects of point data and corresponding stream layers (such as NHD) and identifies TRUE matches (nearest stream layer corresponds to the point layer name; >90% match), MAYBE matches (nearest stream layer and point layer names are partial matches; 70-90% match), and FALSE matches (point and stream layer names do not match). Points whose nearest stream does not have the same name (FALSE match) then search within the searchdist (set by the user) for a TRUE match. All TRUE matches are then snapped to the stream layer. The output is a new sf object with a column describing the match (TRUE, MAYBE, or FALSE), updated geometries (location data) for TRUE matches, and the distance to the nearest stream (nearest match for TRUE matches).
+```r
+snapped_points <- rivmatch(fish_points, nhd_lines, "GNIS_NAME", searchdist = 200)
+```
 
-**Arguments**
+The original four arguments still work. Numeric `searchdist` is in metres, irrespective of the input CRS; supply one radius for all points, one per row, or a length with units. Both objects need a defined CRS, but they can differ. `candidate_id` optionally names a stable unique ID column in the reference data. `ambiguity_m` defaults to 1 metre; two exact candidates whose distances differ by at most this threshold remain unsnapped.
 
-sf1, sf2, column_name, searchdist
-sf1          simple features object for point data
-sf2          simple features object for stream lines, needs same projection (EPSG) as sf1
-column_name  column in both sf1 and sf2 corresponding to stream name (must have same name)
-searchdist   distance (in units of sf object projection) that non-matches search for a TRUE match. 
+Every candidate within a point's own radius is considered. Only an unambiguous exact name after case, punctuation and known abbreviation normalization is eligible to snap. A similar name can produce a `MAYBE` lead but never moves a point. Direction, size, fork/branch, and feature-type distinctions are preserved. Matching closed waterbody names does not establish that a site is a stream; filter reference features to your eligible hydrography in advance.
 
-**Example**
+Output retains input row order and CRS, the legacy string `match` (`TRUE`, `MAYBE`, `FALSE`) and unit-bearing `distance_to_nearest` for the top-ranked name candidate, if any. `original_geometry` retains pre-snap geometry. New diagnostic columns show the candidate ID and name, similarity and reason, candidate count, and distance to the geometrically nearest candidate. Unnamed observations stay unsnapped. Inspect ambiguous and fuzzy leads before making any changes.
 
-Example in which fish collection data represented by a sf points object called 'fish_points' needs to be snapped to the corresponding national hydrography dataset stream line represented by a sf line object called 'nhd_lines'. Both sf objects share the column name "GNIS_NAME" containing the stream's name. The search distance ('searchdist') is 200 meters if the nearest stream line to the fish point does not match (assuming the spatial projection uses meters).
-
-snapped_points -> rivmatch(fish_points, nhd_lines, column_name="GNIS_NAME", searchdist=200) 
-print(snapped_points)
-
-
-
+Run the synthetic example with `source("examples/rivmatch-example.R")`; run regression checks from the repository root with `Rscript tests/test-rivmatch.R`.
 
 # est.month.mean()
+
+The older temperature workflow (including its original input setup) is in `est.month.mean.R`, independent of `rivmatch.R`.
 
 **Description:**
 
